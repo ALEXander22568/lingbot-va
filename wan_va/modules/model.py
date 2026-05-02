@@ -16,20 +16,50 @@ from diffusers.models.modeling_utils import ModelMixin
 from diffusers.models.normalization import FP32LayerNorm
 from einops import rearrange
 from typing import Callable, ClassVar
-from torch.nn.attention.flex_attention import (
-    _mask_mod_signature,
-    BlockMask,
-    create_block_mask,
-    flex_attention,
-    and_masks,
-    or_masks
-)
+# 兼容不同 PyTorch 版本的 flex_attention
+try:
+    from torch.nn.attention.flex_attention import (
+        _mask_mod_signature,
+        BlockMask,
+        create_block_mask,
+        flex_attention,
+        and_masks,
+        or_masks
+    )
+    FLEX_ATTENTION_AVAILABLE = True
+except ImportError:
+    # PyTorch 2.4.x 版本的兼容性处理
+    FLEX_ATTENTION_AVAILABLE = False
+
+    # 创建虚拟实现
+    class BlockMask:
+        pass
+
+    def create_block_mask(*args, **kwargs):
+        return None
+
+    def flex_attention(*args, **kwargs):
+        # 在旧版本中不使用 flex_attention
+        raise NotImplementedError("flex_attention not available in this PyTorch version")
+
+    def and_masks(*args, **kwargs):
+        return None
+
+    def or_masks(*args, **kwargs):
+        return None
 from functools import partial
 
+# 尝试导入 flash_attn，如果失败则使用备用实现
 try:
     from flash_attn_interface import flash_attn_func
-except:
-    from flash_attn import flash_attn_func
+except ImportError:
+    try:
+        from flash_attn import flash_attn_func
+    except ImportError:
+        print("⚠️  Flash-Attention 不可用，使用标准注意力机制")
+        # 使用标准 SDPA 作为备用
+        def flash_attn_func(q, k, v, **kwargs):
+            return custom_sdpa(q, k, v)
 
 __all__ = ['WanTransformer3DModel']
 
@@ -40,10 +70,14 @@ def custom_sdpa(q, k, v):
     return out.transpose(1, 2)
 
 class FlexAttnFunc(nn.Module):
-    flex_attn: ClassVar[Callable] = torch.compile(
-        flex_attention, dynamic=True, 
-    )
-    compiled_create_block_mask: ClassVar[Callable] = torch.compile(create_block_mask)
+    if FLEX_ATTENTION_AVAILABLE:
+        flex_attn: ClassVar[Callable] = torch.compile(
+            flex_attention, dynamic=True,
+        )
+        compiled_create_block_mask: ClassVar[Callable] = torch.compile(create_block_mask)
+    else:
+        flex_attn: ClassVar[Callable] = None
+        compiled_create_block_mask: ClassVar[Callable] = None
     attention_mask: ClassVar[BlockMask] = None
     cross_attention_mask: ClassVar[BlockMask] = None
 
@@ -55,12 +89,16 @@ class FlexAttnFunc(nn.Module):
         self.is_cross = is_cross
     
     def forward(
-        self, 
-        query: torch.Tensor, 
-        key: torch.Tensor, 
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
         value: torch.Tensor,
         dtype=torch.bfloat16,
     ) -> torch.Tensor:
+        if not FLEX_ATTENTION_AVAILABLE:
+            # 使用标准注意力作为备用
+            return custom_sdpa(query, key, value)
+
         q_varlen = rearrange(query[0], "s n d -> 1 n s d")
         k_varlen = rearrange(key[0], "s n d -> 1 n s d")
         v_varlen = rearrange(value[0], "s n d -> 1 n s d")
@@ -69,7 +107,7 @@ class FlexAttnFunc(nn.Module):
         assert dtype in half_dtypes
         def half(x):
             return x if x.dtype in half_dtypes else x.to(dtype)
-        
+
         q_varlen = half(q_varlen)
         k_varlen = half(k_varlen)
         v_varlen = half(v_varlen)
@@ -93,14 +131,18 @@ class FlexAttnFunc(nn.Module):
     @staticmethod
     @torch.no_grad()
     def init_mask(
-        latent_shape, 
-        action_shape, 
-        padded_length, 
+        latent_shape,
+        action_shape,
+        padded_length,
         chunk_size,
         window_size,
         patch_size,
         device,
     ):
+        if not FLEX_ATTENTION_AVAILABLE:
+            print("⚠️  FlexAttention 不可用，跳过掩码初始化")
+            return
+
         torch._inductor.config.realize_opcount_threshold = 100
         B, _, L_F, L_H, L_W = latent_shape
         _, _, A_F, A_H, A_W = action_shape

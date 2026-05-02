@@ -18,7 +18,7 @@ from tqdm import tqdm
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from configs import VA_CONFIGS
-from distributed.fsdp import shard_model
+from distributed.fsdp_compat import shard_model
 from distributed.util import _configure_model, init_distributed
 from modules.utils import (
     WanVAEStreamingWrapper,
